@@ -5,8 +5,6 @@ using CoreProxy.Server.Orleans.Internal;
 using CoreProxy.Server.Orleans.Models;
 using CoreProxy.Server.Orleans.Services;
 using CoreProxy.Server.Orleans.Startup;
-using Microsoft.AspNetCore.Server.Kestrel.Core;
-using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Caching.Memory;
 using NLog;
 using NLog.Web;
@@ -39,7 +37,6 @@ ProxyTokenProtector.Configure(certificatePassword.Password);
 // 配置缺失或 ≤0 时回落到 900 秒（15 分钟）。
 var coreOptions = CoreProxyOptions.FromConfiguration(builder.Configuration);
 builder.Services.AddSingleton(coreOptions);
-var adminInvokeTimeout = coreOptions.AdminInvokeTimeout;
 
 builder.Services.AddSingleton(certificatePassword);
 
@@ -62,10 +59,8 @@ builder.Services.AddSingleton(sp => new TargetResolver(
     sp.GetRequiredService<IMemoryCache>(),
     coreOptions.DnsCacheTtl));
 
-int? maxStreamsPerConnection = coreOptions.Http2MaxStreamsPerConnection;
-
 builder.WebHost.ConfigureKestrel(serverOptions =>
-    KestrelConfigurator.Configure(serverOptions, builder.Configuration, certificate2, maxStreamsPerConnection));
+    KestrelConfigurator.Configure(serverOptions, builder.Configuration, certificate2, coreOptions.Http2MaxStreamsPerConnection));
 
 builder.WebHost.UseKestrelHttpsConfiguration();
 
@@ -128,7 +123,7 @@ app.UseStaticFiles();
 app.MapGrpcService<TunnelGrpcService>();
 app.MapHub<ChatHub>("/chathub");
 
-AdminEndpoints.Map(app, certificatePassword, adminInvokeTimeout);
+AdminEndpoints.Map(app, certificatePassword, coreOptions.AdminInvokeTimeout);
 WelcomeEndpoints.Map(app);
 
 app.Run();

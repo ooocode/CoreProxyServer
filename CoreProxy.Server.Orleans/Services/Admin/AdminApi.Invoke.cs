@@ -1,4 +1,5 @@
 using CoreProxy.Server.Orleans.Internal;
+using CoreProxy.Server.Orleans.Models;
 using Hello;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.SignalR;
@@ -31,7 +32,7 @@ namespace CoreProxy.Server.Orleans.Services
         /// 502 端上调用失败（客户端断开、未实现、抛异常）/ 504 等待设备返回值超时。
         /// invokeOnClient / defaultInvokeTimeout 仅供测试注入；生产调用方不传，默认走真实 SignalR、超时 900s。
         /// </summary>
-        public static async Task<IResult> HandleInvokeAsync(InvokeRequest request, string password, HttpContext ctx,
+        public static async Task<IResult> HandleInvokeAsync(InvokeRequest request, HttpContext ctx,
             IHubContext<ChatHub> hubContext, DeviceRegistry devices,
             InvokeOnClient? invokeOnClient = null, TimeSpan? defaultInvokeTimeout = null)
         {
@@ -54,27 +55,25 @@ namespace CoreProxy.Server.Orleans.Services
             // 未指定 timeoutSeconds 时用服务端默认值（可由配置覆盖）；指定时以请求为准。
             var invokeTimeout = request.TimeoutSeconds is int timeoutSeconds
                 ? TimeSpan.FromSeconds(timeoutSeconds)
-                : defaultInvokeTimeout ?? DefaultInvokeTimeout;
+                // 未注入时回落到配置层唯一的默认值（900 秒），不再在管理 API 里另存一份常量
+                : defaultInvokeTimeout ?? TimeSpan.FromSeconds(CoreProxyOptions.DefaultAdminInvokeTimeoutSeconds);
 
             // 空白 deviceId 等价于不传（全局随机）；否则只在同 DeviceId 的连接里选。
             var pinnedDeviceId = string.IsNullOrWhiteSpace(request.DeviceId) ? null : request.DeviceId;
 
             // 单次枚举同时完成"筛选 + 均匀随机"：水塘抽样保证每条候选被选中的概率相同，
-            // 且不需要为候选列表分配内存。ConcurrentDictionary.Values 的枚举是线程安全的，
-            // 期间设备上下线不会让枚举抛异常，最坏只是把已断开的连接纳入候选（调用时归为 502）。
+            // 且不需要为候选列表分配内存。快照是独立数组，期间设备上下线不影响这次枚举，
+            // 最坏只是把已断开的连接纳入候选（调用时归为 502）。
+            var snapshot = devices.Snapshot();
             SignalrOnlineClient? client = null;
             string? matchedMethod = null;
             var candidateCount = 0;
-            var pinnedDeviceOnline = false;
-            foreach (var candidate in devices.Snapshot())
+            foreach (var candidate in snapshot)
             {
-                if (pinnedDeviceId is not null)
+                if (pinnedDeviceId is not null
+                    && !string.Equals(candidate.DeviceId, pinnedDeviceId, StringComparison.Ordinal))
                 {
-                    if (!string.Equals(candidate.DeviceId, pinnedDeviceId, StringComparison.Ordinal))
-                    {
-                        continue;
-                    }
-                    pinnedDeviceOnline = true;
+                    continue;
                 }
 
                 // 只允许调用设备【主动上报】的方法：没上报就排除，避免把任意方法名透传给设备。
@@ -97,7 +96,10 @@ namespace CoreProxy.Server.Orleans.Services
             {
                 // 指定了 deviceId：同 ID 有连接但都不支持该方法 → 409；同 ID 完全没有连接 → 404。
                 // 未指定 deviceId：没有任何在线连接支持该方法 → 404。
-                return Results.StatusCode(pinnedDeviceId is not null && pinnedDeviceOnline
+                // 只在失败路径上再做一次扫描，主循环不为这个稀有结果维护额外状态。
+                var pinnedDeviceOnline = pinnedDeviceId is not null
+                    && snapshot.Any(c => string.Equals(c.DeviceId, pinnedDeviceId, StringComparison.Ordinal));
+                return Results.StatusCode(pinnedDeviceOnline
                     ? StatusCodes.Status409Conflict
                     : StatusCodes.Status404NotFound);
             }

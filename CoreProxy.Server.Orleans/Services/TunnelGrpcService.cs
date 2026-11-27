@@ -13,7 +13,7 @@ using System.Net.Sockets;
 
 namespace CoreProxy.Server.Orleans.Services
 {
-    public class TunnelGrpcService(
+    public partial class TunnelGrpcService(
         IHostApplicationLifetime hostApplicationLifetime,
         CertificatePassword certificatePassword,
         ILogger<TunnelGrpcService> logger,
@@ -22,6 +22,22 @@ namespace CoreProxy.Server.Orleans.Services
         TunnelRegistry tunnelRegistry,
         DeviceRegistry deviceRegistry) : Greeter.GreeterBase
     {
+        // source-gen 日志：模板在编译期生成并缓存，级别判断由生成代码内部完成，无需手写 IsEnabled 守卫。
+        [LoggerMessage(Level = LogLevel.Information, Message = "开始连接目标服务器 {host}:{port}，ConnectionId:{connectionId}")]
+        private partial void LogStartConnect(string host, int port, string connectionId);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "数据流转发取消 - ConnectionId:{connectionId}")]
+        private partial void LogForwardCancelled(string connectionId);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "数据流转发提前结束（客户端断开）- ConnectionId:{connectionId} {reason}")]
+        private partial void LogForwardTeardown(string connectionId, string reason);
+
+        [LoggerMessage(Level = LogLevel.Error, Message = "数据流转发异常 - ConnectionId:{connectionId}")]
+        private partial void LogForwardError(Exception exception, string connectionId);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "结束连接目标服务器 ConnectionId:{connectionId}")]
+        private partial void LogEndConnect(string connectionId);
+
         /// <summary>
         /// 判断异常是否属于"客户端主动断开"这一正常收尾，而非真实故障。
         /// 代理两端任一端断开（浏览器关闭、gRPC RST、连接被对端重置）都会让另一方向抛这类异常。
@@ -61,8 +77,6 @@ namespace CoreProxy.Server.Orleans.Services
                 throw new RpcException(new Status(StatusCode.Unauthenticated, string.Empty));
             }
         }
-
-        public static long GetUnixTimeMilliseconds() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         /// <summary>
         /// 把 gRPC 的 Peer 字符串（形如 ipv4:127.0.0.1:54321 / ipv6:[::1]:54321，带 scheme 前缀和端口）
@@ -112,13 +126,10 @@ namespace CoreProxy.Server.Orleans.Services
             await responseStream.WriteAsync(new()
             {
                 Payload = ByteString.Empty,
-                UnixTimeMilliseconds = GetUnixTimeMilliseconds()
+                UnixTimeMilliseconds = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             }, cancellationToken);
 
-            if (logger.IsEnabled(LogLevel.Information))
-            {
-                logger.LogInformation("开始连接目标服务器 {host}:{port}，ConnectionId:{connectionId}", host, port, connectionId);
-            }
+            LogStartConnect(host, port, connectionId);
 
             //添加连接信息
             tunnelRegistry.TryAdd(connectionId, new ConnectItem
@@ -144,20 +155,17 @@ namespace CoreProxy.Server.Orleans.Services
                 //未完成的任务
                 var todoTask = completeTask == taskClient ? taskServer : taskClient;
 
-                if (completeTask == taskClient && taskClient.Status == TaskStatus.RanToCompletion && await taskClient)
-                {
-                    //客户端正常发完并且已向目标服务器补发 FIN：目标服务器此时才知道请求结束，
-                    //它的响应可能比"客户端发完"晚任意长时间，所以必须一直等到目标服务器关闭或客户端取消 RPC。
-                    //这里加超时就是截断数据
-                    await Task.WhenAny(todoTask, Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken));
-                }
-                else
-                {
-                    //其余情况（目标服务器先关闭、写入失败、客户端流异常、取消）：
-                    //另一个方向已经没有可送达的数据，给一个收尾窗口即可，不能无限等。
-                    //目标服务器半关闭时协议里没有"通知客户端"的手段，只能靠结束 RPC 让它知道流已经结束
-                    await Task.WhenAny(todoTask, Task.Delay(TunnelDefaults.TeardownWindow, cancellationToken));
-                }
+                //客户端正常发完并且已向目标服务器补发 FIN 时，目标服务器的响应可能比"客户端发完"晚
+                //任意长时间，必须一直等到目标服务器关闭或客户端取消 RPC —— 这里加超时就是截断数据。
+                //其余情况（目标服务器先关闭、写入失败、客户端流异常、取消）：另一个方向已经没有可送达的数据，
+                //给一个收尾窗口即可，不能无限等。目标服务器半关闭时协议里没有"通知客户端"的手段，
+                //只能靠结束 RPC 让它知道流已经结束。
+                //Status 判断保留：客户端任务已失败时即便 await 出 true 也不走无限等待。
+                var clientFinishedCleanly = completeTask == taskClient
+                    && taskClient.Status == TaskStatus.RanToCompletion
+                    && await taskClient;
+                var grace = clientFinishedCleanly ? Timeout.InfiniteTimeSpan : TunnelDefaults.TeardownWindow;
+                await Task.WhenAny(todoTask, Task.Delay(grace, cancellationToken));
 
                 cancellationSource.Cancel();
 
@@ -170,25 +178,18 @@ namespace CoreProxy.Server.Orleans.Services
                     catch (OperationCanceledException)
                     {
                         /* 忽略正常的取消 */
-                        if (logger.IsEnabled(LogLevel.Information))
-                        {
-                            logger.LogInformation("数据流转发取消 - ConnectionId:{connectionId}", connectionId);
-                        }
+                        LogForwardCancelled(connectionId);
                     }
                     catch (Exception ex) when (IsClientTeardown(ex))
                     {
                         //客户端主动断开/RST 请求流是【正常收尾】（浏览器关闭、连接被重置、代理链路结束），
                         //不是故障。此前一律走 LogError，导致每次正常请求结束都刷一条 error，淹没真实故障。
                         //此处仍记下原因（Information），并保留 ex 供需要时排查。
-                        if (logger.IsEnabled(LogLevel.Information))
-                        {
-                            logger.LogInformation("数据流转发提前结束（客户端断开）- ConnectionId:{connectionId} {reason}",
-                                connectionId, ex.Message);
-                        }
+                        LogForwardTeardown(connectionId, ex.Message);
                     }
                     catch (Exception ex)
                     {
-                        logger.LogError(ex, "数据流转发异常 - ConnectionId:{connectionId}", connectionId);
+                        LogForwardError(ex, connectionId);
                     }
                 }
             }
@@ -197,10 +198,7 @@ namespace CoreProxy.Server.Orleans.Services
                 tunnelRegistry.TryRemove(connectionId, out var _);
                 cancellationSource.Cancel();
 
-                if (logger.IsEnabled(LogLevel.Information))
-                {
-                    logger.LogInformation("结束连接目标服务器 ConnectionId:{connectionId}", connectionId);
-                }
+                LogEndConnect(connectionId);
             }
         }
 

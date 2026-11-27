@@ -31,6 +31,12 @@ namespace CoreProxy.Server.Orleans.Internal
         private readonly Func<string, CancellationToken, Task<IReadOnlyList<IPAddress>>> resolveAsync =
             resolveAsync ?? ResolveWithDnsResolverAsync;
 
+        // TTL 每个实例固定，缓存项选项复用同一份，避免每次解析（含缓存命中）都新建一个对象。
+        // IMemoryCache 在写入时会把各属性值复制进自己的条目，共享这个实例是安全的。
+        // ttl <= 0 表示禁用缓存，此时不构造（MemoryCacheEntryOptions 不接受零值，而该路径也用不到它）。
+        private readonly MemoryCacheEntryOptions? cacheEntryOptions =
+            ttl > TimeSpan.Zero ? new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl } : null;
+
         /// <summary>
         /// 解析目标 IP：字面量直接使用，域名走缓存/DNS，优先 IPv4、缺则 IPv6。
         /// 解析不出可用地址（NXDOMAIN / 无 A、AAAA 记录）时与旧实现一致，返回 InvalidArgument。
@@ -51,7 +57,7 @@ namespace CoreProxy.Server.Orleans.Internal
 
             return await memoryCache.GetOrCreateAsync(host,
                 async _ => await ResolveUncachedAsync(host, cancellationToken).ConfigureAwait(false),
-                new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl }).ConfigureAwait(false)
+                cacheEntryOptions).ConfigureAwait(false)
                 //解析工厂内已在无可用地址时抛 InvalidArgument，命中缓存必非空；这里是编译器可空兜底
                 ?? throw new RpcException(new Status(StatusCode.InvalidArgument, host));
         }

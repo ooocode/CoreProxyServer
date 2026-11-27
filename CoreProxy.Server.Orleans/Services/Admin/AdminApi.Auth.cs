@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Http;
+using System.Buffers;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -37,21 +38,40 @@ namespace CoreProxy.Server.Orleans.Services
             // 非法 base64 是外部可直接构造的输入：用 TryFromBase64String 而不是
             // FromBase64String + catch，避免每次探测都抛/接一个 FormatException。
             // 两者对空串、内嵌空白与非法字符的接受/拒绝语义一致。
-            var raw = new byte[encoded.Length];
-            if (!Convert.TryFromBase64String(encoded, raw, out var written))
+            // Basic 凭据是 "user:password"，正常只有几十字节。常见长度用栈缓冲，超长（外部可构造）
+            // 才退回到分配，避免匿名端点被超大 Authorization 头逼出一次大对象分配。
+            const int StackBufferSize = 512;
+            byte[]? rented = null;
+            Span<byte> raw = encoded.Length <= StackBufferSize
+                ? stackalloc byte[StackBufferSize]
+                : (rented = ArrayPool<byte>.Shared.Rent(encoded.Length));
+
+            try
             {
-                return false;
+                if (!Convert.TryFromBase64String(encoded, raw, out var written))
+                {
+                    return false;
+                }
+
+                var decoded = raw[..written];
+
+                // 直接按字节找 ':'，不物化整串；无 ':' 时整段就是口令。
+                var separator = decoded.IndexOf((byte)':');
+                var candidate = separator >= 0 ? decoded[(separator + 1)..] : decoded;
+
+                // 先各自哈希成定长再比较：FixedTimeEquals 对长度不同的输入会立即返回，
+                // 直接比原文会泄漏口令长度。
+                return CryptographicOperations.FixedTimeEquals(
+                    SHA256.HashData(candidate),
+                    SHA256.HashData(Encoding.UTF8.GetBytes(password)));
             }
-
-            var decoded = Encoding.UTF8.GetString(raw, 0, written);
-            var separator = decoded.IndexOf(':');
-            var candidate = separator >= 0 ? decoded[(separator + 1)..] : decoded;
-
-            // 先各自哈希成定长再比较：FixedTimeEquals 对长度不同的输入会立即返回，
-            // 直接比原文会泄漏口令长度。
-            return CryptographicOperations.FixedTimeEquals(
-                SHA256.HashData(Encoding.UTF8.GetBytes(candidate)),
-                SHA256.HashData(Encoding.UTF8.GetBytes(password)));
+            finally
+            {
+                if (rented is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
         }
 
         /// <summary>统一的 401 响应：状态码 + Basic 挑战头。中间件与各 handler 共用，避免两处漂移。</summary>

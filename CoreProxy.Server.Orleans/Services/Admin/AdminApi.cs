@@ -10,16 +10,6 @@ namespace CoreProxy.Server.Orleans.Services
     {
         private const string BasicPrefix = "Basic ";
 
-        /// <summary>未指定 timeoutSeconds 时的默认等待上限（15 分钟）。</summary>
-        public const int DefaultInvokeTimeoutSeconds = 900;
-
-        /// <summary>
-        /// 等客户端返回值的默认上限。SignalR 的 InvokeAsync 本身不设超时，
-        /// 客户端既不返回也不断开时会一直挂着，故由服务端这边兜底；
-        /// 单次请求可用 InvokeRequest.TimeoutSeconds 覆盖。
-        /// </summary>
-        private static readonly TimeSpan DefaultInvokeTimeout = TimeSpan.FromSeconds(DefaultInvokeTimeoutSeconds);
-
         /// <summary>
         /// CancellationTokenSource.CancelAfter 能接受的最大延迟（uint.MaxValue - 1 毫秒，约 49.7 天），
         /// 超过它会抛 ArgumentOutOfRangeException。timeoutSeconds 本身不设业务上限，

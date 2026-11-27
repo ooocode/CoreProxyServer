@@ -20,7 +20,8 @@ namespace CoreProxy.Server.Orleans.Startup
             // 实测：计时器由 1 秒心跳驱动，故对端完全静默到被回收的实际耗时 ≈ Delay + Timeout + 0~2s。
             serverOptions.Limits.Http2.KeepAlivePingTimeout = TimeSpan.FromSeconds(20);
 
-            if (maxStreamsPerConnection is int maxStreams && maxStreams > 0)
+            // CoreProxyOptions 已把"缺失/非正数"归一为 null，这里只区分"设置/未设置"
+            if (maxStreamsPerConnection is int maxStreams)
             {
                 serverOptions.Limits.Http2.MaxStreamsPerConnection = maxStreams;
             }

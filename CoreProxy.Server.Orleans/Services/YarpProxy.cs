@@ -2,7 +2,6 @@ using System.Buffers.Text;
 using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Yarp.ReverseProxy.Forwarder;
 
@@ -45,24 +44,31 @@ namespace CoreProxy.Server.Orleans.Services
             {
                 var path = context.Request.Path.ToUriComponent();
 
-                // 只认服务端签发的 token：优先取路径首段；
+                // 只认服务端签发的 token：优先取路径首段（直接以 span 交给 TryDecrypt，不物化成字符串）；
                 // 没有时由"目标页发起的子资源请求"的 Referer 兜底（顶层导航绝不走这里）。
-                var token = GetFirstSegment(path).ToString();
-                if (!ProxyTokenProtector.TryDecrypt(token, out var host))
+                var firstSegment = GetFirstSegment(path, out var segmentStart);
+                var tokenFromPath = ProxyTokenProtector.TryDecrypt(firstSegment, out var host);
+                if (!tokenFromPath)
                 {
-                    token = IsNavigationRequest(context.Request)
+                    var refererToken = IsNavigationRequest(context.Request)
                         ? string.Empty
                         : GetTokenFromReferer(context.Request.Headers.Referer.ToString());
-                    if (!ProxyTokenProtector.TryDecrypt(token, out host))
+                    if (!ProxyTokenProtector.TryDecrypt(refererToken, out host))
                     {
                         await next(context);
                         return;
                     }
                 }
 
-                // 去掉路径里的 token 段，剩余部分原样转给目标
-                var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                context.Request.Path = '/' + string.Join('/', parts.Where(x => x != token));
+                // 只有 token 来自路径首段时才需要改写路径：切掉首段，剩余部分原样转给目标（一次分配）；
+                // 只剩 token 时归一为 "/"；token 来自 Referer 时路径里没有 token 段，不动它。
+                if (tokenFromPath)
+                {
+                    var segmentEnd = segmentStart + firstSegment.Length;
+                    context.Request.Path = segmentEnd < path.Length && path[segmentEnd] == '/'
+                        ? path[segmentEnd..]
+                        : "/";
+                }
 
                 // 反向代理要把 Host 改成目标自身的 authority：目标应用常据此生成绝对 URL
                 // （重定向、静态资源、回跳地址）。转发原始 Host 会让它回写指向代理本机地址的跳转，
@@ -114,17 +120,24 @@ namespace CoreProxy.Server.Orleans.Services
                 return string.Empty;
             }
 
-            return GetFirstSegment(uri.AbsolutePath).ToString();
+            return GetFirstSegment(uri.AbsolutePath, out _).ToString();
         }
 
         /// <summary>
         /// 取路径首段：等价于 <c>path.Split('/', RemoveEmptyEntries | TrimEntries).FirstOrDefault()</c>，
-        /// 但不分配数组——这是每个请求（含非代理请求）都要走的路径。
+        /// 但不分配——这是每个请求（含非代理请求）都要走的路径。
         /// 路径来自 <see cref="PathString.ToUriComponent"/>，已转义，不会含空白字符。
         /// </summary>
-        private static ReadOnlySpan<char> GetFirstSegment(string path)
+        /// <param name="segmentStart">首段在 <paramref name="path"/> 中的起始下标，供调用方原地切掉该段</param>
+        private static ReadOnlySpan<char> GetFirstSegment(string path, out int segmentStart)
         {
-            var span = path.AsSpan().TrimStart('/');
+            segmentStart = 0;
+            while (segmentStart < path.Length && path[segmentStart] == '/')
+            {
+                segmentStart++;
+            }
+
+            var span = path.AsSpan(segmentStart);
             var end = span.IndexOf('/');
             return end < 0 ? span : span[..end];
         }

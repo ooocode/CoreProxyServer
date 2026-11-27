@@ -2,15 +2,11 @@
 {
     public class AutoExitBackgroundService(IHostApplicationLifetime hostApplicationLifetime) : BackgroundService
     {
-        private readonly IHostApplicationLifetime hostApplicationLifetime = hostApplicationLifetime;
-
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             var dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ExitLogs");
-            if (!Directory.Exists(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
+            // CreateDirectory 幂等，无需先 Exists 判断
+            Directory.CreateDirectory(dir);
 
             using PeriodicTimer timer = new(TimeSpan.FromMinutes(30));
             while (await timer.WaitForNextTickAsync(stoppingToken))

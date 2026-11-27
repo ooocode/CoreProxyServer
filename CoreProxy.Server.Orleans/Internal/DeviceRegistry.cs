@@ -13,15 +13,11 @@ namespace CoreProxy.Server.Orleans.Internal
     {
         private readonly ConcurrentDictionary<string, SignalrOnlineClient> clients = new();
 
-        public int Count => clients.Count;
-
         public bool TryAdd(string connectionId, SignalrOnlineClient client) => clients.TryAdd(connectionId, client);
 
         public bool TryRemove(string connectionId, [MaybeNullWhen(false)] out SignalrOnlineClient client) => clients.TryRemove(connectionId, out client);
 
         /// <summary>返回当前在线客户端的快照，供管理 API 异步枚举时不与连接上下线竞争。</summary>
         public IReadOnlyList<SignalrOnlineClient> Snapshot() => clients.Values.ToArray();
-
-        internal void ClearForTests() => clients.Clear();
     }
 }

@@ -36,7 +36,5 @@ namespace CoreProxy.Server.Orleans.Internal
                 .Select(x => new RuntimeTunnel(x.ClientIp!, x.Target!, x.DateTime))
                 .ToList();
         }
-
-        internal void ClearForTests() => connections.Clear();
     }
 }

@@ -18,11 +18,12 @@ namespace CoreProxy.Server.Orleans.Services
                 return rejection;
             }
 
+            // RepeatedField<string> 本身实现 IReadOnlyList<string>，直接传引用即可，无需 ToArray 复制
             var items = devices.Snapshot()
                 .OrderBy(c => c.DeviceId, StringComparer.Ordinal)
                 .ThenBy(c => c.ConnectionId, StringComparer.Ordinal)
                 .Select(c => new DevicePayload(
-                    c.DeviceId, c.MachineName, c.UserName, c.ConnectionId, c.Methods.ToArray()))
+                    c.DeviceId, c.MachineName, c.UserName, c.ConnectionId, c.Methods))
                 .ToList();
 
             return Results.Json(

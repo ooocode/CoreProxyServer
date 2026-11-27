@@ -34,7 +34,7 @@ namespace CoreProxy.Server.Orleans.Endpoints
             app.MapPost("/api/invoke", (InvokeRequest request, HttpContext ctx,
                 IHubContext<ChatHub> hubContext, DeviceRegistry devices) =>
                 AdminApi.HandleInvokeAsync(
-                    request, password.Password, ctx, hubContext, devices,
+                    request, ctx, hubContext, devices,
                     defaultInvokeTimeout: invokeTimeout));
 
             // 生成加密的反代地址（鉴权同上）：输入目标地址，返回 token 与代理路径。

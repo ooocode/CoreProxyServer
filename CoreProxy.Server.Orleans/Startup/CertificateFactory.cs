@@ -16,21 +16,15 @@ namespace CoreProxy.Server.Orleans.Startup
         {
             //　在本地调试和发布都没有问题，但是通过IIS发布到服务器上之后发现出现找不到文件路径错误。是由于IIS应用程序池中的【加载用户配置文件】选项默认为False。解决此问题需要将该配置修改为True。即可解决该问题。
             string sslDir = Path.Combine(baseDirectory, "ssl");
-            if (!Directory.Exists(sslDir))
-            {
-                Directory.CreateDirectory(sslDir);
-            }
+            // CreateDirectory 本身幂等：目录已存在时直接返回，无需先 Exists 判断
+            Directory.CreateDirectory(sslDir);
 
             string pdxFileName = Path.Combine(sslDir, "https-certificate.pfx");
             string passwordFileName = Path.Combine(sslDir, "https-certificate-password.txt");
             if (File.Exists(pdxFileName) && File.Exists(passwordFileName))
             {
-                var passowrd = File.ReadAllText(passwordFileName).Trim();
-#if NET9_0_OR_GREATER
-                return X509CertificateLoader.LoadPkcs12FromFile(pdxFileName, passowrd);
-#else
-                return new X509Certificate2(pdxFileName, password);
-#endif
+                var pfxPassword = File.ReadAllText(passwordFileName).Trim();
+                return X509CertificateLoader.LoadPkcs12FromFile(pdxFileName, pfxPassword);
             }
 
             using var rsa = RSA.Create(4096);
@@ -66,11 +60,7 @@ namespace CoreProxy.Server.Orleans.Startup
 
             var password = Guid.NewGuid().ToString("N");
             var rawBytes = cert.Export(X509ContentType.Pfx, password);
-#if NET9_0_OR_GREATER
             var certificate = X509CertificateLoader.LoadPkcs12(rawBytes, password, X509KeyStorageFlags.PersistKeySet | X509KeyStorageFlags.Exportable);
-#else
-            var certificate = new X509Certificate2(rawBytes, password);
-#endif
             File.WriteAllBytes(pdxFileName, rawBytes);
             File.WriteAllText(passwordFileName, password);
             return certificate;
@@ -78,9 +68,8 @@ namespace CoreProxy.Server.Orleans.Startup
 
         public static CertificatePassword ComputePassword(X509Certificate2 certificate, string baseDirectory)
         {
-            var cerBytes = certificate.GetRawCertData();
-            var bytes = SHA256.HashData(cerBytes);
-            var result = Convert.ToHexString(bytes);
+            // 与大写十六进制的 SHA-256 摘要等价（GetCertHashString 输出同样是大写 hex）
+            var result = certificate.GetCertHashString(HashAlgorithmName.SHA256);
 
             string fileName = Path.Combine(baseDirectory, "ssl", "client-password.txt");
             File.WriteAllText(fileName, result);

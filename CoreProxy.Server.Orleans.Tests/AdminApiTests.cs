@@ -254,7 +254,7 @@ namespace CoreProxy.Server.Orleans.Tests
             // （ILoggerFactory、IJsonOptions…），真实应用中由框架注入，这里补 + 最小日志容器。
             ctx.RequestServices = new ServiceCollection().AddLogging().BuildServiceProvider();
 
-            var result = await AdminApi.HandleInvokeAsync(request, "pw", ctx, HubContext, devices, invokeOnClient, defaultInvokeTimeout);
+            var result = await AdminApi.HandleInvokeAsync(request, ctx, HubContext, devices, invokeOnClient, defaultInvokeTimeout);
             await result.ExecuteAsync(ctx);
             return ctx;
         }
