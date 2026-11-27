@@ -135,6 +135,73 @@ namespace CoreProxy.Exe.Tests
             Assert.AreEqual($"gzip|{body.Length}", await response.Content.ReadAsStringAsync());
         }
 
+        /// <summary>
+        /// 请求头 TriAddWithoutValidation 对 Content-Type 会失败（它是内容头），
+        /// 必须挂到 Content 上；否则上游收到 octet-stream，网关按 JSON 解析直接失败。
+        /// </summary>
+        [TestMethod]
+        public async Task 压缩后仍保留ContentType()
+        {
+            var body = Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("可压缩内容", 500)));
+            string? upstreamContentType = null;
+
+            await using var upstream = await FakeUpstream.StartAsync(async context =>
+            {
+                upstreamContentType = context.Request.ContentType;
+                await ReadBodyAsync(context.Request);
+                await context.Response.WriteAsync("ok");
+            });
+
+            await using var proxy = await ProxyHost.StartAsync(upstream, mode: AnthropicCompressionMode.Br, minBytes: 1024);
+            using var client = new HttpClient { Timeout = Timeout };
+
+            using var content = new ByteArrayContent(body);
+            content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+            using var request = new HttpRequestMessage(HttpMethod.Post, proxy.Url + "v1/messages") { Content = content };
+            await client.SendAsync(request);
+
+            Assert.AreEqual("application/json", upstreamContentType, "压缩后 Content-Type 必须保住");
+        }
+
+        // ---------------- 客户端自带压缩 ----------------
+
+        /// <summary>
+        /// 客户端自己发 gzip 请求体、且我们的压缩没生效（Mode=Off）时：
+        /// 必须把 Content-Encoding: gzip 原样传给上游，否则上游把压缩字节当明文读。
+        /// </summary>
+        [TestMethod]
+        public async Task 客户端自带压缩且不重压时保留其ContentEncoding()
+        {
+            var plain = Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("客户端自己压过的内容", 300)));
+            using var ms = new MemoryStream();
+            using (var gz = new GZipStream(ms, CompressionLevel.Fastest, leaveOpen: true))
+            {
+                gz.Write(plain);
+            }
+
+            var gzipped = ms.ToArray();
+            string? upstreamEncoding = null;
+            byte[]? upstreamBody = null;
+
+            await using var upstream = await FakeUpstream.StartAsync(async context =>
+            {
+                upstreamEncoding = context.Request.Headers.ContentEncoding.ToString();
+                upstreamBody = await ReadBodyAsync(context.Request);
+                await context.Response.WriteAsync("ok");
+            });
+
+            await using var proxy = await ProxyHost.StartAsync(upstream, mode: AnthropicCompressionMode.Off, minBytes: 1024);
+            using var client = new HttpClient { Timeout = Timeout };
+
+            using var content = new ByteArrayContent(gzipped);
+            content.Headers.TryAddWithoutValidation("Content-Encoding", "gzip");
+            using var request = new HttpRequestMessage(HttpMethod.Post, proxy.Url + "v1/messages") { Content = content };
+            await client.SendAsync(request);
+
+            Assert.AreEqual("gzip", upstreamEncoding, "客户端声明的 gzip 必须透传，否则上游读不懂 body");
+            CollectionAssert.AreEqual(gzipped, upstreamBody, "body 应当原样转发");
+        }
+
         // ---------------- 透传 ----------------
 
         [TestMethod]

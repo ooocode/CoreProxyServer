@@ -126,7 +126,7 @@ namespace CoreProxy.Internal
                 upstreamRequest.Content = new ByteArrayContent(encoded?.Body ?? raw);
             }
 
-            ForwardRequestHeaders(request, upstreamRequest, hasContent, encoded?.Encoding);
+            ForwardRequestHeaders(request, upstreamRequest, encoded?.Encoding);
 
             Interlocked.Increment(ref _requests);
 
@@ -259,21 +259,14 @@ namespace CoreProxy.Internal
         /// 逐跳头不透传；内容头（content-type 等）必须挂到 Content 上，
         /// 而 HttpRequestMessage.Headers 不肯收它们（TryAddWithoutValidation 返回 false）。
         /// </summary>
-        private static void ForwardRequestHeaders(HttpRequest request, HttpRequestMessage destination, bool hasContent, string? compressionEncoding)
+        private static void ForwardRequestHeaders(HttpRequest request, HttpRequestMessage destination, string? compressionEncoding)
         {
-            //客户端自己已经压过了，别再压第二层
-            var alreadyEncoded = hasContent && compressionEncoding is null
-                && request.Headers.ContentEncoding.Count > 0;
-
+            //我们没压时，循环会把客户端自己的 Content-Encoding 原样透传过去；
+            //我们压了则在下面覆盖。两种情况下声明都必须与 body 一致，
+            //否则上游会把压缩字节当明文读（实测：空声明 → 上游 JSON 解析失败）
             foreach (var header in request.Headers)
             {
                 if (_hopByHop.Contains(header.Key))
-                {
-                    continue;
-                }
-
-                //压缩/已压缩的请求，编码与长度都由 body 现算，不抄客户端声明的
-                if (alreadyEncoded && header.Key.Equals("Content-Encoding", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -288,8 +281,9 @@ namespace CoreProxy.Internal
 
             if (compressionEncoding is not null)
             {
-                //Content-Type 等已由上面透传，这里只覆盖编码声明
-                destination.Content!.Headers.TryAddWithoutValidation("Content-Encoding", compressionEncoding);
+                //我们自己压了：编码由 body 决定，覆盖客户端的声明（Content-Type 等已透传）
+                destination.Content!.Headers.Remove("Content-Encoding");
+                destination.Content.Headers.TryAddWithoutValidation("Content-Encoding", compressionEncoding);
             }
         }
 
