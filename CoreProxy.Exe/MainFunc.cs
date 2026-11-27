@@ -15,6 +15,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Net.Http.Headers;
 using Prometheus;
+using System.Net;
 using System.Text;
 
 namespace CoreProxy
@@ -23,7 +24,7 @@ namespace CoreProxy
     {
         private static WebApplication? _app;
 
-        public static async Task StartMain(List<ServerItem> serverItems, string[] args)
+        public static async Task StartMain(List<ServerItem> serverItems, AnthropicProxyOptions? anthropicProxyOptions, string[] args)
         {
             //var options = AppJsonSerializerContext.Default.Options;
             //JsonNode schema = options.GetJsonSchemaAsNode(typeof(ServerConfig));
@@ -32,6 +33,20 @@ namespace CoreProxy
 
             var urls = serverItems.Select(x => $"http://*:{x.LocalListenerPort}")
                 .ToList();
+
+            //上行压缩反代独占一个只绑回环的明文端点（Claude Code 只从本机连它）。
+            //端口和隧道端口撞了就不加，避免 Kestrel 报重复绑定
+            if (anthropicProxyOptions is not null)
+            {
+                if (serverItems.Any(x => x.LocalListenerPort == anthropicProxyOptions.ListenPort))
+                {
+                    throw new InvalidOperationException(
+                        $"AnthropicProxy:ListenPort={anthropicProxyOptions.ListenPort} 与 Servers 里的 LocalListenerPort 重复");
+                }
+
+                urls.Add($"http://127.0.0.1:{anthropicProxyOptions.ListenPort}");
+            }
+
             var urlsString = string.Join(";", urls);
             var argsList = args.ToList();
             argsList.Add("--urls=" + urlsString);
@@ -58,11 +73,27 @@ namespace CoreProxy
             builder.Services.AddSingleton(serverItems);
             builder.Services.AddSingleton<Socket5ConnectionHandlerService>();
             builder.Services.AddSingleton<GrpcTransportHandlerService>();
-            builder.WebHost.UseKestrelHttpsConfiguration();
-            builder.WebHost.ConfigureKestrel(static serverOptions =>
+
+            if (anthropicProxyOptions is not null)
             {
-                serverOptions.ConfigureEndpointDefaults(static (Microsoft.AspNetCore.Server.Kestrel.Core.ListenOptions listenOptions) =>
+                builder.Services.AddSingleton(anthropicProxyOptions);
+                builder.Services.AddSingleton<AnthropicCompressProxy>();
+            }
+
+            builder.WebHost.UseKestrelHttpsConfiguration();
+            builder.WebHost.ConfigureKestrel(serverOptions =>
+            {
+                serverOptions.ConfigureEndpointDefaults(listenOptions =>
                 {
+                    //上行压缩反代是普通 HTTP/1.1 请求，不参与 SOCKS5 嗅探
+                    //（嗅探要等首包凑够 2 字节，对明确指向它的请求只是白等）
+                    if (anthropicProxyOptions is not null
+                        && listenOptions.EndPoint is IPEndPoint { Port: var port }
+                        && port == anthropicProxyOptions.ListenPort)
+                    {
+                        return;
+                    }
+
                     var socket5Service = listenOptions.ApplicationServices.GetRequiredService<Socket5ConnectionHandlerService>();
                     listenOptions.Use(socket5Service.OnConnectedAsync);
                 });
@@ -104,6 +135,19 @@ namespace CoreProxy
                 builder.Services.AddCors();
             }
             _app = builder.Build();
+
+            //上行压缩反代：独占自己那个端口的**所有**路径，必须挂在其它路由之前
+            if (anthropicProxyOptions is not null)
+            {
+                var listenPort = anthropicProxyOptions.ListenPort;
+                _app.UseWhen(
+                    context => context.Connection.LocalPort == listenPort,
+                    branch => branch.Run(context =>
+                        context.RequestServices.GetRequiredService<AnthropicCompressProxy>().HandleAsync(context)));
+
+                _app.Lifetime.ApplicationStopping.Register(
+                    () => _app.Services.GetRequiredService<AnthropicCompressProxy>().LogSummary());
+            }
 
             if (builder.Environment.IsDevelopment())
             {

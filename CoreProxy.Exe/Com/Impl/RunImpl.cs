@@ -32,7 +32,9 @@ public partial class RunImpl : IRun
             Marshal.ThrowExceptionForHR(hr);
             return;
         }
-        MainFunc.StartMain(serverItems, args.Take(argCount).ToArray());
+        //COM 这条路拿不到 appsettings.json 的 AnthropicProxy 配置，因此不启用上行压缩反代
+        //（要启用就走 Program.Main，它读 exe 同目录下的配置）
+        MainFunc.StartMain(serverItems, null, args.Take(argCount).ToArray());
     }
 
     //public void OnLog(IRun.OnLogDelegate callback)
